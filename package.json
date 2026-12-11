@@ -1,0 +1,27 @@
+{
+  "name": "biomimetic-architectures",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Explore, design, visualize and validate swarm-grown polyline structures for additive manufacturing.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "generate": "tsx cli/generate.ts"
+  },
+  "dependencies": {
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/three": "^0.187.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.0",
+    "vite": "^7.3.8",
+    "vite-plugin-singlefile": "^2.3.4",
+    "vitest": "^4.0.0"
+  }
+}

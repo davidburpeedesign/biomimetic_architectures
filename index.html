@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swarm lattice explorer</title>
+<meta name="claude:search" content="An interactive 3D tool for growing strut lattices with swarm and multi-agent algorithms: leaf venation, flocking, slime mould trails and ant colony paths. Adjust the rules and envelope, watch the polyline network grow on a build plate, and check it against additive manufacturing limits such as overhang angle, support and slenderness. A generative design and biomimicry playground with a parameter panel, a 3D viewport and a printability report.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+</head>
+<body>
+<div id="app">
+  <aside id="design" class="panel" aria-label="Design controls"></aside>
+  <main id="stage">
+    <canvas id="view" aria-label="3D view of the structure. Drag to orbit, scroll to zoom."></canvas>
+    <header id="bar"></header>
+    <div id="legend"></div>
+    <div id="status" role="status" aria-live="polite"></div>
+  </main>
+  <aside id="report" class="panel" aria-label="Printability report"></aside>
+</div>
+<script type="module" src="/src/app/main.ts"></script>
+</body>
+</html>
