@@ -6,11 +6,11 @@ import { dist, elevation, type Vec3 } from './vec';
 /** Shared clean-up applied to whatever an algorithm grew. Order: weld → cross-link → prune → relax → drop floating → drop unsupported. */
 export const postParams: ParamSpec[] = [
   { key: 'weld', label: 'Weld distance', min: 0, max: 6, step: 0.1, value: 1, unit: 'mm', hint: 'Merges nodes closer than this.' },
-  { key: 'link', label: 'Cross-link reach', min: 0, max: 40, step: 0.5, value: 12, unit: 'mm', hint: 'Joins nearby branches into loops. 0 turns it off.' },
+  { key: 'link', label: 'Cross-link reach', min: 0, max: 40, step: 0.5, value: 0, unit: 'mm', hint: 'Adds extra links between nearby strands after growth. 0 turns it off.' },
   { key: 'linkGap', label: 'Cross-link gap', min: 1, max: 12, step: 1, value: 4, unit: 'nodes', hint: 'Minimum spacing between links along a branch.' },
   { key: 'linkPrintable', label: 'Printable links only', min: 0, max: 1, step: 1, value: 1, toggle: true },
   { key: 'prune', label: 'Prune twigs under', min: 0, max: 40, step: 0.5, value: 6, unit: 'mm', hint: 'Removes short dangling ends.' },
-  { key: 'relax', label: 'Relax passes', min: 0, max: 20, step: 1, value: 2, hint: 'Smooths kinks; shortens strands slightly.' },
+  { key: 'relax', label: 'Relax passes', min: 0, max: 20, step: 1, value: 0, hint: 'Smooths kinks, but can tilt struts below the self-supporting angle.' },
   { key: 'dropFloating', label: 'Drop floating parts', min: 0, max: 1, step: 1, value: 1, toggle: true },
   { key: 'dropUnsupported', label: 'Drop struts that start in mid-air', min: 0, max: 1, step: 1, value: 0, toggle: true },
 ];

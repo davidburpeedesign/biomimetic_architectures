@@ -1,4 +1,6 @@
 import { Graph, PLATE_EPS, components, polylines, supportedNodes } from './graph';
+import { strutVolume, uniformSections, type Sections } from './sections';
+import type { Shaped } from './shape';
 import { dist, elevation } from './vec';
 
 /**
@@ -13,7 +15,7 @@ export interface ProcessProfile {
   minAngle: number;
   /** Longest strut that may fall below minAngle and still be bridged, mm. */
   maxBridge: number;
-  /** Strut diameter to build, mm. */
+  /** Nominal strut diameter, mm: used as is when struts are not shaped to stress. */
   diameter: number;
   /** Thinnest strut the process resolves reliably, mm. */
   minDiameter: number;
@@ -23,17 +25,23 @@ export interface ProcessProfile {
   build: [number, number, number];
   /** Material density, g/cm³. */
   density: number;
+  /** Young's modulus, MPa. */
+  E: number;
+  /** Strength within a layer, MPa. */
+  strength: number;
+  /** Fraction of that strength available along the build direction (1 = isotropic). */
+  zStrength: number;
 }
 
 export const profiles: ProcessProfile[] = [
-  { id: 'fdm', name: 'FDM / FFF', material: 'PLA', minAngle: 45, maxBridge: 8, diameter: 1.2, minDiameter: 0.8, maxSlenderness: 30, build: [220, 220, 250], density: 1.24 },
-  { id: 'sla', name: 'SLA / DLP', material: 'Standard resin', minAngle: 30, maxBridge: 3, diameter: 0.8, minDiameter: 0.4, maxSlenderness: 35, build: [145, 145, 175], density: 1.15 },
-  { id: 'sls', name: 'SLS / MJF', material: 'PA12', minAngle: 0, maxBridge: 1000, diameter: 1.0, minDiameter: 0.7, maxSlenderness: 45, build: [300, 300, 300], density: 0.95 },
-  { id: 'lpbf', name: 'Metal LPBF', material: 'Ti-6Al-4V', minAngle: 45, maxBridge: 2, diameter: 0.6, minDiameter: 0.3, maxSlenderness: 25, build: [250, 250, 300], density: 4.43 },
+  { id: 'fdm', name: 'FDM / FFF', material: 'PLA', minAngle: 45, maxBridge: 8, diameter: 1.2, minDiameter: 0.8, maxSlenderness: 30, build: [220, 220, 250], density: 1.24, E: 3300, strength: 50, zStrength: 0.5 },
+  { id: 'sla', name: 'SLA / DLP', material: 'Standard resin', minAngle: 30, maxBridge: 3, diameter: 0.8, minDiameter: 0.4, maxSlenderness: 35, build: [145, 145, 175], density: 1.15, E: 2800, strength: 55, zStrength: 0.9 },
+  { id: 'sls', name: 'SLS / MJF', material: 'PA12', minAngle: 0, maxBridge: 1000, diameter: 1.0, minDiameter: 0.7, maxSlenderness: 45, build: [300, 300, 300], density: 0.95, E: 1700, strength: 48, zStrength: 0.85 },
+  { id: 'lpbf', name: 'Metal LPBF', material: 'Ti-6Al-4V', minAngle: 45, maxBridge: 2, diameter: 0.6, minDiameter: 0.3, maxSlenderness: 25, build: [250, 250, 300], density: 4.43, E: 110000, strength: 950, zStrength: 0.95 },
 ];
 
 /** Per-edge flag bits. */
-export const FLAG = { overhang: 1, unsupported: 2, slender: 4, bridged: 8 } as const;
+export const FLAG = { overhang: 1, unsupported: 2, slender: 4, bridged: 8, overstressed: 16, thin: 32 } as const;
 
 export type Severity = 'error' | 'warning' | 'info' | 'pass';
 
@@ -56,7 +64,7 @@ export interface Metrics {
   plateContacts: number;
   /** mm */
   totalLength: number;
-  /** mm³, struts as cylinders, overlap at nodes ignored. */
+  /** mm³, integrating each strut's section; overlap at nodes ignored. */
   volume: number;
   /** g */
   mass: number;
@@ -65,6 +73,13 @@ export interface Metrics {
   /** Strut volume ÷ bounding-box volume. */
   relativeDensity: number;
   meanAngle: number;
+  /** Smallest and largest section dimension anywhere, mm. */
+  thinnest: number;
+  widest: number;
+  /** Peak stress ÷ allowable, or null without an analysis. */
+  maxUtilisation: number | null;
+  /** Largest node displacement under the load case, mm, or null. */
+  maxDisplacement: number | null;
   /** Share of strut length that passes every check, 0–1. */
   printable: number;
 }
@@ -78,7 +93,8 @@ export interface Validation {
   lines: number[][];
 }
 
-export function validate(g: Graph, profile: ProcessProfile): Validation {
+export function validate(g: Graph, profile: ProcessProfile, shaped?: Shaped): Validation {
+  const sec: Sections = shaped?.sections ?? uniformSections(g, profile.diameter);
   const E = g.edges.length, V = g.nodes.length;
   const edgeFlags = new Uint8Array(E);
   const edgeAngle = new Float32Array(E);
@@ -105,7 +121,10 @@ export function validate(g: Graph, profile: ProcessProfile): Validation {
 
   // 2. Support: a node is buildable if a path from the plate reaches it without ever dropping
   //    by more than a strut radius. Anything else would start printing in mid-air.
-  const supported = supportedNodes(g, profile.diameter / 2, adj);
+  let thinnest = Infinity, widest = 0;
+  for (const [a, b] of g.edges) for (const n of [a, b]) (thinnest = Math.min(thinnest, 2 * sec.b[n])), (widest = Math.max(widest, 2 * sec.a[n]));
+  if (!E) thinnest = widest = profile.diameter;
+  const supported = supportedNodes(g, thinnest / 2, adj);
   let plateContacts = 0;
   for (let n = 0; n < V; n++) if (g.nodes[n][2] <= PLATE_EPS && adj[n].length) plateContacts++;
   let unsupported = 0;
@@ -118,11 +137,27 @@ export function validate(g: Graph, profile: ProcessProfile): Validation {
   const lines = polylines(g);
   let slender = 0;
   for (const line of lines) {
-    let l = 0;
-    for (let k = 1; k < line.length; k++) l += dist(g.nodes[line[k - 1]], g.nodes[line[k]]);
-    if (l / profile.diameter > profile.maxSlenderness) {
+    let l = 0, d = 0;
+    for (let k = 1; k < line.length; k++) {
+      const seg = dist(g.nodes[line[k - 1]], g.nodes[line[k]]);
+      l += seg;
+      d += seg * (sec.b[line[k - 1]] + sec.b[line[k]]); // length-weighted minor diameter
+    }
+    if (l > 0 && l / (d / l) > profile.maxSlenderness) {
       slender++;
       for (let k = 1; k < line.length; k++) edgeFlags[g.edgeIndex(line[k - 1], line[k])] |= FLAG.slender;
+    }
+  }
+
+  // 4. Minimum feature and stress.
+  let thin = 0, over = 0, maxU = 0;
+  for (let i = 0; i < E; i++) {
+    const [a, b] = g.edges[i];
+    if (2 * Math.min(sec.b[a], sec.b[b]) < profile.minDiameter - 1e-6) (edgeFlags[i] |= FLAG.thin), thin++;
+    if (shaped?.analysis) {
+      maxU = Math.max(maxU, shaped.utilisation[i]);
+      // 2% covers the iterative solver's tolerance; sizing itself aims at 75% of allowable.
+      if (shaped.utilisation[i] > 1.02) (edgeFlags[i] |= FLAG.overstressed), over++;
     }
   }
 
@@ -143,10 +178,9 @@ export function validate(g: Graph, profile: ProcessProfile): Validation {
     for (let k = 0; k < 3; k++) (lo[k] = Math.min(lo[k], p[k])), (hi[k] = Math.max(hi[k], p[k]));
   });
   const size: [number, number, number] = E ? [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]] : [0, 0, 0];
-  const r = profile.diameter / 2;
-  const volume = Math.PI * r * r * total;
+  const volume = strutVolume(g, sec);
   let good = 0;
-  for (let i = 0; i < E; i++) if (!(edgeFlags[i] & (FLAG.overhang | FLAG.unsupported | FLAG.slender))) good += lengths[i];
+  for (let i = 0; i < E; i++) if (!(edgeFlags[i] & (FLAG.overhang | FLAG.unsupported | FLAG.slender | FLAG.thin))) good += lengths[i];
 
   const deg = `${profile.minAngle}°`;
   if (!E) add('empty', 'error', 'No geometry', 'The run produced no struts. Loosen the parameters or enlarge the envelope.');
@@ -159,18 +193,26 @@ export function validate(g: Graph, profile: ProcessProfile): Validation {
       unsupported ? `${unsupported} struts cannot be reached from the plate by a rising path. They would start in mid-air and need support material.`
         : 'Every strut is reachable from the plate by a rising path.', unsupported);
     add('slender', slender ? 'warning' : 'pass', 'Slenderness',
-      slender ? `${slender} unbraced spans exceed ${profile.maxSlenderness}× the strut diameter. Add cross-links or thicken the struts.`
-        : `No unbraced span exceeds ${profile.maxSlenderness}× the strut diameter.`, slender);
-    if (profile.diameter < profile.minDiameter)
-      add('feature', 'error', 'Strut too thin', `${profile.diameter} mm struts are below the ${profile.minDiameter} mm this process resolves.`);
-    const fit = size.map((s, k) => s + profile.diameter <= profile.build[k]);
+      slender ? `${slender} unbraced spans exceed ${profile.maxSlenderness}× their thickness. Add braces or thicken the struts.`
+        : `No unbraced span exceeds ${profile.maxSlenderness}× its thickness.`, slender);
+    add('feature', thin ? 'error' : 'pass', 'Minimum feature',
+      thin ? `${thin} struts are thinner than the ${profile.minDiameter} mm this process resolves.`
+        : `The thinnest section is ${thinnest.toFixed(2)} mm; the process resolves ${profile.minDiameter} mm.`, thin);
+    if (shaped?.analysis) {
+      const a = shaped.analysis;
+      add('stress', !a.converged ? 'warning' : over ? 'error' : 'pass', 'Stress under load',
+        !a.converged ? 'The analysis did not settle; treat the stress figures as rough.'
+          : over ? `${over} ${over === 1 ? 'strut exceeds its' : 'struts exceed their'} allowable stress (peak ${(maxU * 100).toFixed(0)}%). Raise the widest dimension, add strands, or lower the load.`
+          : `Peak utilisation is ${(maxU * 100).toFixed(0)}% of allowable; the top moves ${a.maxDisplacement.toFixed(2)} mm.`, over);
+    }
+    const fit = size.map((s, k) => s + widest <= profile.build[k]);
     add('fit', fit.every(Boolean) ? 'pass' : 'error', 'Build volume',
       fit.every(Boolean) ? `Fits the ${profile.build.join(' × ')} mm build volume.`
         : `${size.map((s) => s.toFixed(0)).join(' × ')} mm exceeds the ${profile.build.join(' × ')} mm build volume.`);
     if (C > 1) add('parts', 'warning', 'Separate parts', `The structure is ${C} disconnected pieces.`, C);
     add('loops', loops ? 'pass' : 'info', 'Interconnection',
       loops ? `${loops} closed loops give alternative load paths${dangling ? `; ${dangling} dangling ends remain` : ''}.`
-        : `A pure tree: no closed loops, ${dangling} dangling ends. Raise cross-link reach to tie branches together.`, loops);
+        : `A pure tree: no closed loops, ${dangling} dangling ends. Raise brace reach to tie strands together.`, loops);
     if (crowded) add('crowded', 'info', 'Crowded nodes', `${crowded} nodes join more than 6 struts, where material will pool.`, crowded);
   }
 
@@ -181,6 +223,9 @@ export function validate(g: Graph, profile: ProcessProfile): Validation {
       totalLength: total, volume, mass: (volume / 1000) * profile.density, size,
       relativeDensity: E && size[0] * size[1] * size[2] > 0 ? volume / (size[0] * size[1] * size[2]) : 0,
       meanAngle: total ? angleSum / total : 0,
+      thinnest, widest,
+      maxUtilisation: shaped?.analysis ? maxU : null,
+      maxDisplacement: shaped?.analysis ? shaped.analysis.maxDisplacement : null,
       printable: total ? good / total : 0,
     },
   };
