@@ -4,16 +4,23 @@ A prototype for exploring, designing, visualising and validating strut structure
 flocking swarm, aimed at additive manufacturing.
 
 There is one engine, the **flock weave**: agents climb off the build plate under boids rules and
-their trails become strands, braced to their neighbours. The result is a graph of
-**interconnected polylines** (millimetres, Z up) that regenerates in milliseconds. Two slower
-layers sit on top of it: every strut is given a **continuously varying cross section** sized from
-a frame analysis, and the whole thing can be turned into a **voxel solid** on demand.
+their trails become strands, braced to their neighbours. There are two geometry types, and no
+meshes:
+
+- **Beam graph**: nodes, struts and traced polylines (millimetres, Z up), with an elliptical
+  section at every node. It regenerates in milliseconds and is what the frame analysis runs on.
+- **Signed distance field**: a sparse, VDB-style narrow-band grid that the beam graph and its
+  sections are rasterised into. It is the geometry that gets made: it realises the variable
+  profiles, blends joints, and is where printability is read layer by layer.
+
+Meshing is left downstream: the field exports as sparse leaves ready for OpenVDB or any mesher.
 
 ```
-recipe ──► flock ──► polylines ──► clean-up ──► strut shaping ──► validation ──► voxel solid
-(seed, envelope,     (instant)     (weld, prune)  (frame analysis,   (print + stress   (on demand)
- rules, variables,                                 elliptical         checks)
- constraints, loads)                               sections)
+recipe ──► flock ──► beam graph ──► clean-up ──► strut shaping ──► validation
+(seed, envelope,     (instant)      (weld, prune)  (frame analysis,   (strut checks)
+ rules, variables,                                  elliptical             │
+ constraints, loads)                                sections)              ▼
+                                                              distance field ──► layers, overhangs, volume
 ```
 
 ## Run it
@@ -27,8 +34,8 @@ npm run dev
 ```
 
 Opens the explorer: design controls on the left, the 3D view in the middle, the report on the
-right. Sliders regrow the polylines instantly; strut shaping follows in the background (2–3 s for
-the default). `Grow` replays the growth step by step.
+right. Sliders regrow the beam graph instantly; strut shaping (2–3 s for the default) and then the
+distance field (about 1 s) follow in the background. `Grow` replays the growth step by step.
 
 ```bash
 npm run build
@@ -43,11 +50,11 @@ npm test
 ### Headless
 
 ```bash
-npm run generate -- --seed 12 --shape dome --profile fdm --set agents=48 --set counter=1 --keepout 0,0,60,18 --solid --out out/weave
+npm run generate -- --seed 12 --shape dome --profile fdm --set agents=48 --set counter=1 --keepout 0,0,60,18 --sdf --out out/weave
 ```
 
-Writes `out/weave.obj` (polylines), `.json` (graph, sections, recipe), `-profiles.stl` and, with
-`--solid`, `-solid.stl`, and prints the report. `npm run generate -- --help` lists every parameter.
+Writes `out/weave.obj` (polylines) and `.json` (graph, sections, recipe) and, with `--sdf`,
+`-sdf.json` (the sparse field), and prints the report. `npm run generate -- --help` lists every parameter.
 
 ## The flock engine
 
@@ -83,16 +90,41 @@ a flat blade and back.
 
 Limits on thinnest and widest dimension, flattest aspect, safety factor and smoothing are controls.
 
-## Voxel solid
+## Distance field
 
-The polylines and their sections are rasterised into a signed distance field and meshed with
-surface nets into one closed body. Voxel size, joint blend (a smooth union between strands, so
-junctions fillet) and a skin offset are controls. This is the layer for geometry that swept tubes
-cannot express; further field operations (shells, textures, boolean with an imported part) belong here.
+The field is stored like a VDB: space is cut into 8³ leaves and only leaves within the narrow
+band of the surface exist. Values are signed distance divided by the band half-width, clamped
+to −1…1: negative inside, 0 on the surface, +1 for everything not stored.
+
+Each strut is rasterised as a tapered rod whose section runs from the ellipse at one node to the
+ellipse at the other. Rods are unioned along a polyline (so a strand stays smooth) and polylines
+are blended into each other (so joints fillet). The field controls the profiles beyond what the
+analysis sized:
+
+- **Section shape**: a superellipse exponent, from elliptical (2) towards rectangular.
+- **Section scale** and **skin offset**: thicken or thin everything without re-analysing.
+- **Joint blend**: the fillet radius where strands meet.
+- **Process minimum**: no section is ever thinner than the smallest printable feature.
+- **Voxel size** and **band half-width**.
+
+Every stored voxel also remembers its nearest strut, so per-strut data (status, angle, stress)
+colours the field.
+
+Printability is read straight off the field: a surface voxel overhangs when the field's gradient
+points down more steeply than the self-supporting angle allows. Unlike the strut check, this
+sees joints, blends and caps. The report gives overhanging surface, the worst layer, and material
+area per layer.
+
+In the explorer the field is raymarched in a shader, never meshed:
+
+- **SDF surface**: sphere-traced zero level, coloured by the nearest strut.
+- **SDF volume**: the whole band, coloured by the data ramp from −1 (inside) to +1 (outside).
+- **Slice**: the part below a cutting height, and the field on the cut, ramp-coloured, with the
+  printed perimeter as a hairline and overhanging perimeter marked. Drag to step through layers.
 
 ## Validation
 
-Checks run against an editable process profile (FDM, SLA, SLS/MJF, metal LPBF):
+Strut checks run on the beam graph against an editable process profile (FDM, SLA, SLS/MJF, metal LPBF):
 
 - **Overhang**: struts shallower than the self-supporting angle, unless short enough to bridge.
 - **Support from the plate**: every strut must be reachable from the plate by a rising path.
@@ -132,12 +164,12 @@ src/core/            no DOM, runs in Node and the browser
   sections.ts        per-node elliptical sections and strut frames
   frame.ts           3D frame analysis (matrix-free conjugate gradient, two-level preconditioner)
   shape.ts           load case, anisotropic allowable, stress-driven sizing
-  sweep.ts           swept profile mesh for preview and STL
-  solid.ts           voxel distance field, surface nets
+  sdf.ts             sparse narrow-band distance field, layer and overhang reading
   validate.ts        process profiles, checks, metrics
-  export.ts          OBJ polylines, JSON graph + sections, binary STL
+  export.ts          OBJ polylines, JSON graph + sections, sparse SDF JSON
   pipeline.ts        Recipe → Result
-src/app/             three.js explorer; worker.ts runs shaping and voxels off the main thread
+src/app/             three.js explorer; field-shader.ts raymarches the field; worker.ts runs shaping
+                     and the field off the main thread
 cli/generate.ts      headless generator
 tests/               vitest
 ```
@@ -148,7 +180,10 @@ tests/               vitest
 - More load cases, placed load and support points, and sizing to the envelope of several cases.
 - Field-driven variables: painted or imported scalar fields in place of height and radius; stress
   fed back into the flock so strands follow load paths.
-- Voxel operations: skins, boolean with imported parts, graded infill, non-elliptical sections.
+- Field operations: skins, booleans with imported parts, graded infill, textures; sections that
+  vary in shape (not just size) with stress.
+- OpenVDB (.vdb) export and downstream meshing for slicers that need STL.
+- Speed: rasterise leaves in parallel workers; update only the leaves a change touches.
 - Imported meshes as envelopes and keep-outs.
 - Toolpath output: continuous polyline G-code for robotic and spatial extrusion.
 - Saved recipes and side-by-side comparison of variants.

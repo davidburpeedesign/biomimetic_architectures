@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  Graph, allowable, analyse, buildSolid, components, crossLink, defaultRecipe, dropFloating, edgeFrame, generate,
-  polylines, profiles, pruneTwigs, shapeStruts, strutVolume, surfaceNets, sweep, toJSON, toOBJ, toSTL, uniformSections,
-  validate, voxelize, weld, FLAG,
+  Graph, allowable, analyse, buildSdf, buildSdfGrid, components, crossLink, defaultRecipe, dropFloating, edgeFrame, generate,
+  polylines, profiles, pruneTwigs, shapeStruts, sdfAt, sdfLayers, sdfToJSON, sdfVolume, strutVolume, toJSON, toOBJ, uniformSections,
+  validate, weld, FLAG,
 } from '../src/core';
 
 const fdm = profiles[0];
@@ -189,15 +189,13 @@ describe('flock weave', () => {
     const varied = generate(quick({ seeding: 1, ring: 0.5, cohesion: 1.2, wander: 0, cohVar: -1, sepVar: 1 })).graph;
     expect(spread(varied, 80, 110)).toBeGreaterThan(spread(flat, 80, 110));
   });
-  it('exports OBJ, JSON with sections, and STL', () => {
+  it('exports OBJ and JSON with sections', () => {
     const obj = toOBJ(r.graph);
     expect(obj.match(/^v /gm)!.length).toBe(r.graph.nodes.length);
     expect(obj.match(/^l /gm)!.length).toBe(r.validation.metrics.polylines);
     const json = JSON.parse(toJSON(r.graph, r.shaped.sections));
     expect(json.edges.length).toBe(r.graph.edges.length);
     expect(json.sections.a.length).toBe(r.graph.nodes.length);
-    const stl = toSTL(sweep(r.graph, r.shaped.sections));
-    expect(stl.byteLength).toBe(84 + new DataView(stl).getUint32(80, true) * 50);
   });
 });
 
@@ -267,46 +265,66 @@ describe('strut shaping', () => {
   }, 60000);
 });
 
-describe('voxel solid', () => {
-  it('reproduces the volume of a round strut', () => {
+describe('distance field', () => {
+  const rod = (d: number, top: [number, number, number] = [0, 0, 30]) => {
     const g = new Graph();
-    g.addEdge(g.addNode([0, 0, 0]), g.addNode([0, 0, 30]));
-    const s = uniformSections(g, 4);
-    const f = voxelize(g, s, { voxel: 0.4, blend: 0, offset: 0 });
-    const rod = strutVolume(g, s) + (4 / 3) * Math.PI * 2 ** 3; // cylinder plus two rounded caps
-    const inside = f.data.reduce((n, v) => n + (v < 0 ? 1 : 0), 0) * f.h ** 3;
-    expect(inside / rod).toBeGreaterThan(0.93);
-    expect(inside / rod).toBeLessThan(1.07);
+    g.addEdge(g.addNode([0, 0, 0]), g.addNode(top));
+    return { g, s: uniformSections(g, d) };
+  };
+  it('reproduces the volume of a round strut and stays within -1..1', () => {
+    const { g, s } = rod(4);
+    const f = buildSdfGrid(g, s, { voxel: 0.4, band: 3, blend: 0, offset: 0, exponent: 2, scale: 1 });
+    const want = strutVolume(g, s) + (4 / 3) * Math.PI * 2 ** 3; // cylinder plus two rounded caps
+    expect(sdfVolume(f) / want).toBeGreaterThan(0.95);
+    expect(sdfVolume(f) / want).toBeLessThan(1.05);
+    expect(Math.min(...f.values)).toBe(-1);
+    expect(Math.max(...f.values)).toBe(1);
   });
-  it('meshes into a closed surface', () => {
-    const g = new Graph();
-    const a = g.addNode([0, 0, 0]), b = g.addNode([0, 0, 12]);
-    g.addEdge(a, b);
-    g.addEdge(b, g.addNode([8, 0, 20]));
-    g.addEdge(b, g.addNode([-8, 0, 20]));
-    const m = surfaceNets(voxelize(g, uniformSections(g, 3), { voxel: 0.5, blend: 1, offset: 0 }));
-    expect(m.indices.length).toBeGreaterThan(1000);
-    // Closed and consistently wound: every directed edge is matched by its reverse.
-    const edges = new Map<string, number>();
-    for (let t = 0; t < m.indices.length; t += 3)
-      for (let k = 0; k < 3; k++) {
-        const i = m.indices[t + k], j = m.indices[t + ((k + 1) % 3)];
-        edges.set(`${i}>${j}`, (edges.get(`${i}>${j}`) ?? 0) + 1);
-      }
-    let open = 0;
-    for (const [key, n] of edges) {
-      const [i, j] = key.split('>');
-      if (edges.get(`${j}>${i}`) !== n) open++;
-    }
-    expect(open).toBe(0);
+  it('is sparse: only leaves near the surface are stored', () => {
+    const { g, s } = rod(2, [30, 30, 30]);
+    const f = buildSdfGrid(g, s, { voxel: 0.4, band: 3, blend: 0, offset: 0, exponent: 2, scale: 1 });
+    expect(f.leafCount * 512).toBeLessThan(0.1 * f.dims[0] * f.dims[1] * f.dims[2]);
+    // On the axis the field is negative; far from it, background.
+    const at = (p: number[]) => sdfAt(f, ...(p.map((c, k) => Math.round((c - f.origin[k]) / f.voxel)) as [number, number, number]));
+    expect(at([15, 15, 15])).toBeLessThan(0);
+    expect(at([28, 2, 2])).toBe(1);
   });
-  it('builds from a grown weave', () => {
+  it('lets the field reshape sections: squarer, scaled and offset profiles hold more material', () => {
+    const { g, s } = rod(4);
+    const base = { voxel: 0.4, band: 3, blend: 0, offset: 0, exponent: 2, scale: 1 };
+    const v = (p: object) => sdfVolume(buildSdfGrid(g, s, { ...base, ...p }));
+    const round = v({});
+    expect(v({ exponent: 6 }) / round).toBeGreaterThan(1.1);
+    expect(v({ exponent: 6 }) / round).toBeLessThan(4 / Math.PI + 0.05);
+    expect(v({ scale: 1.5 }) / round).toBeGreaterThan(1.9);
+    expect(v({ offset: 0.5 })).toBeGreaterThan(round * 1.3);
+  });
+  it('reads overhangs off the field: a flat strut overhangs, a steep one does not', () => {
+    const share = (top: [number, number, number]) => {
+      const g = new Graph();
+      const a = g.addNode([0, 0, 0]), b = g.addNode([0, 0, 15]);
+      g.addEdge(a, b);
+      g.addEdge(b, g.addNode(top));
+      const f = buildSdfGrid(g, uniformSections(g, 2), { voxel: 0.4, band: 3, blend: 0, offset: 0, exponent: 2, scale: 1 });
+      const l = sdfLayers(f, 45);
+      const sum = (x: Float32Array) => x.reduce((p, q) => p + q, 0);
+      return sum(l.overhang) / sum(l.surface);
+    };
+    expect(share([20, 0, 16])).toBeGreaterThan(0.08);
+    expect(share([8, 0, 30])).toBeLessThan(0.01);
+  });
+  it('builds from a grown weave and exports', () => {
     const r = defaultRecipe();
     r.structure.analyse = 0;
     r.params.agents = 12;
-    r.solid.voxel = 1;
-    const solid = buildSolid(r, generate(r));
-    expect(solid.mesh.indices.length).toBeGreaterThan(10000);
-    expect(solid.volume).toBeGreaterThan(0);
+    r.sdf.voxel = 1;
+    const { grid, volume, layers } = buildSdf(r, generate(r));
+    expect(grid.leafCount).toBeGreaterThan(100);
+    expect(volume).toBeGreaterThan(0);
+    expect(layers.area.length).toBe(grid.dims[2]);
+    expect(layers.mask.length).toBe(grid.values.length);
+    const json = JSON.parse(sdfToJSON(grid));
+    expect(json.leaves.length).toBe(grid.leafCount * 3);
+    expect(atob(json.data).length).toBe(grid.leafCount * 512);
   });
 });

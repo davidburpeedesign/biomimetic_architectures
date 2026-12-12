@@ -1,23 +1,29 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import type { Constraints, DomainSpec, Graph, Mesh, Shaped, Validation, Vec3 } from '../core';
-import { FLAG, expandConstraints, sweep } from '../core';
+import type { Constraints, DomainSpec, Graph, LayerStats, SdfGrid, Shaped, Validation, Vec3 } from '../core';
+import { FLAG, expandConstraints, sdfDense, eachLeaf } from '../core';
+import { fieldShader } from './field-shader';
 
 export type ColorMode = 'status' | 'angle' | 'stress' | 'plain';
-export type Geometry = 'lines' | 'profiles' | 'solid';
+/** Beam graph as lines, or the distance field rendered as its surface, as a volume, or cut at a layer. */
+export type Geometry = 'graph' | 'surface' | 'volume' | 'slice';
 
 const css = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const STOPS = ['mint', 'blue', 'indigo', 'violet', 'void', 'maroon-deep', 'maroon', 'salmon', 'blush'];
 
-/** three.js viewport: build plate, envelope, constraints, and the structure as lines, swept profiles or a voxel solid. Z is up. */
+/** three.js viewport: build plate, envelope, constraints, and the structure as a beam graph or a raymarched distance field. Z is up. */
 export class Viewer {
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
   private camera = new THREE.PerspectiveCamera(35, 1, 1, 5000);
   private controls: OrbitControls;
   private lines = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ vertexColors: true }));
-  private body = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.7, metalness: 0.05 }));
-  private solid = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshStandardMaterial({ roughness: 0.75, metalness: 0.02 }));
+  /** A box around the field; its fragment shader marches rays through the 3D textures. No mesh of the part exists. */
+  private field = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.ShaderMaterial({ ...fieldShader(), side: THREE.BackSide }));
+  private fieldTex: THREE.Data3DTexture | null = null;
+  private infoTex: THREE.Data3DTexture | null = null;
+  private grid: SdfGrid | null = null;
+  private layers: LayerStats | null = null;
   private agents = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ size: 5, sizeAttenuation: false }));
   private stage = new THREE.Group();
   private dirty = true;
@@ -27,10 +33,11 @@ export class Viewer {
   /** Self-supporting angle, which splits the angle view into its cool and hot halves. */
   minAngle = 45;
   mode: ColorMode = 'status';
-  geometry: Geometry = 'lines';
+  geometry: Geometry = 'graph';
+  /** Height of the slice, mm. */
+  sliceZ = 60;
   private model: { g: Graph; v: Validation | null; s: Shaped | null } | null = null;
   private stageArgs: [DomainSpec, [number, number, number], Constraints, number] | null = null;
-  private hasSolid = false;
 
   constructor(private canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
@@ -42,7 +49,12 @@ export class Viewer {
     const key = new THREE.DirectionalLight(0xffffff, 2.4), fill = new THREE.DirectionalLight(0xffffff, 0.8);
     key.position.set(120, -160, 300);
     fill.position.set(-200, 120, 60);
-    this.scene.add(this.stage, this.lines, this.body, this.solid, this.agents, key, fill, new THREE.HemisphereLight(0xffffff, 0x555555, 1.5));
+    this.field.renderOrder = 2;
+    this.field.onBeforeRender = (_r, _s, cam) => {
+      const u = (this.field.material as THREE.ShaderMaterial).uniforms;
+      u.viewProj.value.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+    };
+    this.scene.add(this.stage, this.lines, this.field, this.agents, key, fill, new THREE.HemisphereLight(0xffffff, 0x555555, 1.5));
     new ResizeObserver(() => this.resize()).observe(canvas.parentElement!);
     new MutationObserver(() => this.retheme()).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
     this.readTheme();
@@ -68,7 +80,10 @@ export class Viewer {
     this.palette.envelope.copy(ground).lerp(this.palette.line, 0.38);
     this.scene.background = ground;
     (this.agents.material as THREE.PointsMaterial).color.copy(this.palette.accent);
-    (this.solid.material as THREE.MeshStandardMaterial).color.copy(this.palette.line);
+    const u = (this.field.material as THREE.ShaderMaterial).uniforms;
+    u.ramp.value = this.ramp.map((c) => new THREE.Vector3(c.r, c.g, c.b));
+    u.paper.value.set(this.palette.line.r, this.palette.line.g, this.palette.line.b);
+    u.accent.value.set(this.palette.accent.r, this.palette.accent.g, this.palette.accent.b);
   }
   private retheme() {
     this.readTheme();
@@ -173,28 +188,58 @@ export class Viewer {
     this.model = { g, v, s };
     this.refresh();
   }
-  /** Show (or clear) the voxel solid. */
-  setSolid(m: Mesh | null) {
-    this.solid.geometry.dispose();
-    this.solid.geometry = new THREE.BufferGeometry();
-    this.hasSolid = !!m;
-    if (m) {
-      this.solid.geometry.setAttribute('position', new THREE.BufferAttribute(m.positions, 3));
-      this.solid.geometry.setIndex(new THREE.BufferAttribute(m.indices, 1));
-      this.solid.geometry.computeVertexNormals();
+  /** Show (or clear) the distance field. Uploads it as a 3D texture; per-strut data rides in a second one. */
+  setField(grid: SdfGrid | null, layers: LayerStats | null) {
+    this.fieldTex?.dispose();
+    this.infoTex?.dispose();
+    this.fieldTex = this.infoTex = null;
+    this.grid = grid;
+    this.layers = layers;
+    if (grid) {
+      const [nx, ny, nz] = grid.dims;
+      const tex = (data: Uint8Array, format: THREE.PixelFormat, filter: THREE.MagnificationTextureFilter) => {
+        const t = new THREE.Data3DTexture(data, nx, ny, nz);
+        t.format = format;
+        t.type = THREE.UnsignedByteType;
+        t.minFilter = t.magFilter = filter;
+        t.unpackAlignment = 1;
+        t.needsUpdate = true;
+        return t;
+      };
+      this.fieldTex = tex(sdfDense(grid), THREE.RedFormat, THREE.LinearFilter);
+      this.infoTex = tex(new Uint8Array(nx * ny * nz * 4), THREE.RGBAFormat, THREE.NearestFilter);
+      const u = (this.field.material as THREE.ShaderMaterial).uniforms;
+      u.field.value = this.fieldTex;
+      u.info.value = this.infoTex;
+      u.dims.value.set(nx, ny, nz);
+      u.origin.value.set(...grid.origin);
+      u.voxel.value = grid.voxel;
+      u.band.value = grid.band;
+      // The box spans voxel centres ± half a voxel.
+      const size = new THREE.Vector3(nx, ny, nz).multiplyScalar(grid.voxel);
+      this.field.scale.copy(size);
+      this.field.position.set(...grid.origin).addScaledVector(new THREE.Vector3(nx - 1, ny - 1, nz - 1), grid.voxel / 2);
     }
     this.refresh();
   }
+  /** The layer the slice sits in, with what the field says about it. */
+  layerAt(z: number) {
+    if (!this.grid || !this.layers) return null;
+    const i = Math.round((z - this.grid.origin[2]) / this.grid.voxel);
+    if (i < 0 || i >= this.layers.area.length) return { index: i, area: 0, overhang: 0, surface: 0 };
+    return { index: i, area: this.layers.area[i], overhang: this.layers.overhang[i], surface: this.layers.surface[i] };
+  }
+  get hasField() {
+    return !!this.grid;
+  }
   refresh() {
     if (!this.model) return;
-    const { g, s } = this.model;
+    const { g } = this.model;
     const E = g.edges.length;
     const c = new THREE.Color();
-    const showSolid = this.geometry === 'solid' && this.hasSolid;
-    const showBody = !showSolid && this.geometry !== 'lines' && !!s;
-    this.solid.visible = showSolid;
-    this.body.visible = showBody;
-    this.lines.visible = !showSolid && !showBody;
+    const showField = this.geometry !== 'graph' && !!this.grid;
+    this.field.visible = showField;
+    this.lines.visible = !showField;
 
     const edgeRGB = new Float32Array(E * 3);
     for (let i = 0; i < E; i++) {
@@ -215,25 +260,37 @@ export class Viewer {
       this.lines.geometry.setAttribute('position', new THREE.BufferAttribute(pos, 3));
       this.lines.geometry.setAttribute('color', new THREE.BufferAttribute(col, 3));
     }
-    if (showBody) {
-      const m = sweep(g, s!.sections);
-      const first = new Int32Array(g.nodes.length).fill(-1);
-      g.edges.forEach(([a, b], i) => {
-        if (first[a] < 0) first[a] = i;
-        if (first[b] < 0) first[b] = i;
+    if (showField && this.grid && this.infoTex && this.layers && E === this.model.g.edges.length) {
+      // Paint each stored voxel with its nearest strut's colour; alpha marks overhanging surface.
+      const grid = this.grid, layers = this.layers;
+      const [nx, ny] = grid.dims;
+      const out = this.infoTex.image.data as Uint8Array;
+      out.fill(0);
+      const plain = this.mode === 'plain';
+      eachLeaf(grid, (at, x0, y0, z0) => {
+        for (let k = 0; k < 512; k++) {
+          const e = grid.owner[at + k];
+          if (e < 0 && !layers.mask[at + k]) continue;
+          const o = 4 * (x0 + (k & 7) + nx * (y0 + ((k >> 3) & 7) + ny * (z0 + (k >> 6))));
+          if (e >= 0 && e < E && !plain) (out[o] = edgeRGB[e * 3] * 255), (out[o + 1] = edgeRGB[e * 3 + 1] * 255), (out[o + 2] = edgeRGB[e * 3 + 2] * 255);
+          else (out[o] = this.palette.line.r * 255), (out[o + 1] = this.palette.line.g * 255), (out[o + 2] = this.palette.line.b * 255);
+          out[o + 3] = layers.mask[at + k] ? 255 : 0;
+        }
       });
-      const col = new Float32Array(m.strut.length * 3);
-      for (let k = 0; k < m.strut.length; k++) {
-        const e = m.strut[k] >= 0 ? m.strut[k] : first[-m.strut[k] - 1];
-        col.set(edgeRGB.subarray(e * 3, e * 3 + 3), k * 3);
-      }
-      this.body.geometry.dispose();
-      this.body.geometry = new THREE.BufferGeometry();
-      this.body.geometry.setAttribute('position', new THREE.BufferAttribute(m.positions, 3));
-      this.body.geometry.setAttribute('normal', new THREE.BufferAttribute(m.normals, 3));
-      this.body.geometry.setAttribute('color', new THREE.BufferAttribute(col, 3));
-      this.body.geometry.setIndex(new THREE.BufferAttribute(m.indices, 1));
+      this.infoTex.needsUpdate = true;
+      const u = (this.field.material as THREE.ShaderMaterial).uniforms;
+      u.mode.value = this.geometry === 'volume' ? 1 : 0;
+      u.slicing.value = this.geometry === 'slice';
+      u.zCut.value = this.geometry === 'slice' ? this.sliceZ : 1e6;
+      u.marks.value = this.mode === 'status';
     }
+    this.dirty = true;
+  }
+  /** Move the slice without repainting the field. */
+  setSlice(z: number) {
+    this.sliceZ = z;
+    const u = (this.field.material as THREE.ShaderMaterial).uniforms;
+    if (this.geometry === 'slice') u.zCut.value = z;
     this.dirty = true;
   }
 

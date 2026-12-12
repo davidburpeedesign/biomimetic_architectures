@@ -5,7 +5,7 @@ import { postParams, postProcess } from './postprocess';
 import { Rng } from './rng';
 import { uniformSections } from './sections';
 import { shapeStruts, structureParams, type Shaped } from './shape';
-import { solidParams, solidVolume, surfaceNets, voxelize, type Mesh, type VoxelField } from './solid';
+import { buildSdfGrid, sdfLayers, sdfParams, sdfVolume, type LayerStats, type SdfGrid } from './sdf';
 import { defaults, type Params, type Simulation } from './types';
 import { profiles, validate, type ProcessProfile, type Validation } from './validate';
 
@@ -20,8 +20,8 @@ export interface Recipe {
   post: Params;
   /** Load case and strut shaping. */
   structure: Params;
-  /** Voxel solid settings. */
-  solid: Params;
+  /** Distance-field settings: resolution and how sections are realised in the field. */
+  sdf: Params;
   profile: ProcessProfile;
 }
 
@@ -35,7 +35,7 @@ export function defaultRecipe(overrides: Partial<Recipe> = {}): Recipe {
     constraints: { keepOut: [], attractors: [] },
     post: defaults(postParams),
     structure: defaults(structureParams),
-    solid: defaults(solidParams),
+    sdf: defaults(sdfParams),
     profile: { ...profiles[0] },
     ...overrides,
   };
@@ -91,15 +91,15 @@ export function generate(r: Recipe): Result {
   return finish(r, sim.graph(), steps);
 }
 
-export interface Solid {
-  field: VoxelField;
-  mesh: Mesh;
+export interface Sdf {
+  grid: SdfGrid;
   /** mm³ */
   volume: number;
+  layers: LayerStats;
 }
 
-/** Turn the polyline model and its sections into one blended voxel body. */
-export function buildSolid(r: Recipe, res: Result): Solid {
-  const field = voxelize(res.graph, res.shaped.sections, r.solid);
-  return { field, mesh: surfaceNets(field), volume: solidVolume(field) };
+/** Turn the beam graph and its sections into the sparse distance field: the geometry that gets made. */
+export function buildSdf(r: Recipe, res: Pick<Result, 'graph' | 'shaped'>): Sdf {
+  const grid = buildSdfGrid(res.graph, res.shaped.sections, { ...r.sdf, minHalf: r.profile.minDiameter / 2 });
+  return { grid, volume: sdfVolume(grid), layers: sdfLayers(grid, r.profile.minAngle) };
 }

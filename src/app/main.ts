@@ -1,8 +1,8 @@
 import './style.css';
 import {
-  MAX_STEPS, PACE, assess, cleanUp, defaultRecipe, flockParams, postParams, profiles, solidParams, startSimulation,
-  structureParams, sweep, toJSON, toOBJ, toSTL, unshaped, FLAG,
-  type DomainShape, type Graph, type Mesh, type ParamSpec, type Params, type Recipe, type Result, type Shaped, type Simulation,
+  MAX_STEPS, PACE, assess, cleanUp, defaultRecipe, flockParams, postParams, profiles, sdfParams, sdfToJSON, startSimulation,
+  structureParams, toJSON, toOBJ, unshaped, FLAG,
+  type DomainShape, type Graph, type ParamSpec, type Sdf, type Params, type Recipe, type Result, type Shaped, type Simulation,
 } from '../core';
 import { Viewer, type ColorMode, type Geometry } from './viewer';
 import { run, type Done, type Job } from './worker';
@@ -27,12 +27,13 @@ const recipe: Recipe = defaultRecipe();
 let sim: Simulation | null = null;
 let steps = 0;
 let result: Result | null = null;
-let solid: { mesh: Mesh; volume: number; h: number; ms: number } | null = null;
+/** The distance field for the current structure, once built. */
+let field: { sdf: Sdf; ms: number } | null = null;
 const animate = !matchMedia('(prefers-reduced-motion: reduce)').matches;
 let paused = false;
 let elapsed = 0;
 /** What the worker is busy with, shown in the status line. */
-let busy: '' | 'shaping' | 'voxelising' = '';
+let busy: '' | 'shaping' | 'field' = '';
 let shapeMs = 0;
 const viewer = new Viewer($('view') as HTMLCanvasElement);
 
@@ -68,7 +69,7 @@ function status() {
   const m = result.validation.metrics;
   $('status').textContent = `${fmt(result.steps)} steps · ${fmt(m.nodes)} nodes · ${fmt(m.polylines)} polylines · grown in ${fmt(elapsed)} ms`
     + (busy === 'shaping' ? ' · shaping struts…' : result.shaped.analysis ? ` · shaped in ${fmt(shapeMs / 1000, 1)} s` : '')
-    + (busy === 'voxelising' ? ' · building voxel solid…' : '');
+    + (busy === 'field' ? ' · building distance field…' : field ? ` · field in ${fmt(field.ms / 1000, 1)} s` : '');
 }
 function present() {
   if (!result) return;
@@ -79,47 +80,64 @@ function present() {
   status();
 }
 let shapeToken = 0;
-/** Clean up and validate at once with round struts, then shape them in the background. */
+/** Clean up and validate at once with round struts, then shape them and build the field in the background. */
 function settle(raw: Graph, stepCount: number) {
   const graph = cleanUp(recipe, raw);
   result = assess(recipe, raw, graph, unshaped(recipe, graph), stepCount);
-  dropSolid();
+  dropField();
   const token = ++shapeToken;
-  busy = recipe.structure.analyse && graph.edges.length ? 'shaping' : '';
+  const analyse = recipe.structure.analyse && graph.edges.length;
+  busy = analyse ? 'shaping' : '';
   present();
-  if (!busy) return;
+  if (!analyse) return buildField();
   submit({ kind: 'shape', recipe: structuredClone(recipe), ...plain(graph) }).then((d) => {
     if (token !== shapeToken || d.kind !== 'shape' || !result) return; // superseded by a newer change
     busy = '';
     shapeMs = d.ms;
     result = assess(recipe, raw, graph, d.shaped as Shaped, stepCount);
     present();
+    buildField();
   });
 }
-function dropSolid() {
-  solid = null;
-  viewer.setSolid(null);
-  if (viewer.geometry === 'solid') viewer.geometry = 'profiles';
-  renderSolid();
+function dropField() {
+  field = null;
+  fieldToken++;
+  viewer.setField(null, null);
+  renderField();
 }
-function buildVoxels() {
-  if (!result || !result.graph.edges.length || busy) return;
-  const token = shapeToken;
-  busy = 'voxelising';
+let fieldToken = 0;
+/** Rasterise the beam graph and its sections into the distance field. */
+function buildField() {
+  if (!result || !result.graph.edges.length || busy === 'shaping') return;
+  const token = ++fieldToken, shaped = shapeToken;
+  busy = 'field';
   status();
-  renderSolid();
-  submit({ kind: 'solid', recipe: structuredClone(recipe), ...plain(result.graph), shaped: result.shaped }).then((d) => {
+  renderField();
+  submit({ kind: 'sdf', recipe: structuredClone(recipe), ...plain(result.graph), shaped: result.shaped }).then((d) => {
+    if (token !== fieldToken || shaped !== shapeToken || d.kind !== 'sdf') return;
     busy = '';
-    if (token !== shapeToken || d.kind !== 'solid') return status();
-    solid = { mesh: { positions: d.positions, indices: d.indices }, volume: d.volume, h: d.h, ms: d.ms };
-    viewer.geometry = 'solid';
-    viewer.setSolid(solid.mesh);
-    renderSolid();
+    field = { sdf: d.sdf, ms: d.ms };
+    const [, , nz] = d.sdf.grid.dims;
+    const top = d.sdf.grid.origin[2] + (nz - 1) * d.sdf.grid.voxel;
+    if (viewer.sliceZ > top) viewer.sliceZ = Math.round(top / 2);
+    viewer.setField(d.sdf.grid, d.sdf.layers);
+    renderField();
     renderReport();
     renderBar();
     status();
   });
 }
+const rebuildFieldSoon = (() => {
+  let t = 0;
+  return () => {
+    clearTimeout(t);
+    t = window.setTimeout(() => {
+      if (busy === 'shaping') return;
+      busy = '';
+      buildField();
+    }, 200);
+  };
+})();
 function complete() {
   if (!sim) return;
   const raw = sim.graph();
@@ -144,7 +162,7 @@ function grow(animated: boolean) {
   }
   elapsed = 0;
   owed = 1;
-  dropSolid();
+  dropField();
   renderBar();
 }
 let owed = 0, lastFrame = 0;
@@ -177,7 +195,7 @@ const regrowSoon = soon(() => grow(false), 120);
 const resettleSoon = soon(() => result && settle(result.raw, result.steps), 150);
 
 // ---------------------------------------------------------------- controls
-function field(group: string, spec: ParamSpec, value: number, set: (v: number) => void): HTMLElement {
+function field_(group: string, spec: ParamSpec, value: number, set: (v: number) => void): HTMLElement {
   const id = `f-${group}-${spec.key}`;
   const hint = spec.hint ? h('span', { class: 'hint' }, spec.hint) : null;
   if (spec.toggle) {
@@ -203,7 +221,7 @@ const section = (title: string, open: boolean, ...kids: Child[]) =>
   h('details', open ? { open: '' } : {}, h('summary', {}, h('h2', {}, title)), h('div', { class: 'fields' }, ...kids));
 const groupsOf = (specs: ParamSpec[]) => [...new Set(specs.map((s) => s.group ?? ''))];
 const fieldsFor = (prefix: string, specs: ParamSpec[], group: string, store: Params, changed: () => void) =>
-  specs.filter((s) => (s.group ?? '') === group).map((s) => field(prefix, s, store[s.key], (v) => { store[s.key] = v; changed(); }));
+  specs.filter((s) => (s.group ?? '') === group).map((s) => field_(prefix, s, store[s.key], (v) => { store[s.key] = v; changed(); }));
 
 /** Editable list of points with a few numeric properties: keep-out zones and attractors. */
 function listEditor<T extends Record<string, number>>(id: string, title: string, items: T[], cols: [keyof T & string, string][], make: () => T, hint: string): HTMLElement {
@@ -261,12 +279,12 @@ function renderDesign() {
           () => ({ x: Math.round(d.x * 0.3), y: 0, z: Math.round(d.z * 0.6), reach: 40, strength: 2 }), 'Points that pull nearby strands toward them.'),
       ] : []))),
     section('Envelope', false, shape,
-      ...domainSpecs.map((s) => field('d', s, d[s.key as 'x'], (v) => { d[s.key as 'x'] = v; regrowSoon(); }))),
+      ...domainSpecs.map((s) => field_('d', s, d[s.key as 'x'], (v) => { d[s.key as 'x'] = v; regrowSoon(); }))),
     section('Clean-up', false, ...fieldsFor('c', postParams, '', recipe.post, resettleSoon)),
   );
 }
 
-const geometries: [Geometry, string][] = [['lines', 'Lines'], ['profiles', 'Profiles'], ['solid', 'Voxel solid']];
+const geometries: [Geometry, string][] = [['graph', 'Beam graph'], ['surface', 'SDF surface'], ['volume', 'SDF volume'], ['slice', 'Slice']];
 const modes: [ColorMode, string][] = [['status', 'Printability'], ['angle', 'Angle'], ['stress', 'Stress'], ['plain', 'Plain']];
 function renderBar() {
   const growing = !!sim;
@@ -277,22 +295,42 @@ function renderBar() {
     growing ? h('button', { onclick: () => { paused = !paused; renderBar(); } }, paused ? 'Resume' : 'Pause') : null,
     growing ? h('button', { onclick: () => { const t0 = performance.now(); while (sim && steps < MAX_STEPS && !(steps++, sim.step())); elapsed += performance.now() - t0; complete(); } }, 'Skip to end') : null,
     group('Show geometry as', geometries, viewer.geometry, (v) => {
-      if (v === 'solid' && !solid) return buildVoxels();
       viewer.geometry = v;
       viewer.refresh();
       renderBar();
     }),
-    group('Colour struts by', modes, viewer.mode, (v) => { viewer.mode = v; viewer.refresh(); renderBar(); }),
+    viewer.geometry === 'volume' ? null : group('Colour struts by', modes, viewer.mode, (v) => { viewer.mode = v; viewer.refresh(); renderBar(); }),
     h('span', { class: 'spacer' }),
     h('button', { onclick: () => viewer.frame(recipe.domain.z, Math.max(recipe.domain.x, recipe.domain.y)) }, 'Reset view'),
   ];
+  if (viewer.geometry === 'slice' && field) {
+    const g = field.sdf.grid;
+    const top = g.origin[2] + (g.dims[2] - 1) * g.voxel;
+    const range = h('input', { type: 'range', id: 'f-slice', min: 0, max: +top.toFixed(2), step: g.voxel, value: viewer.sliceZ, 'aria-label': 'Slice height' });
+    const out = h('output', { for: 'f-slice' });
+    const show = () => {
+      const l = viewer.layerAt(viewer.sliceZ);
+      out.textContent = `${fmt(viewer.sliceZ, 1)} mm · layer ${l ? l.index : '–'}`;
+      sliceNote();
+    };
+    range.addEventListener('input', () => {
+      viewer.setSlice(+range.value);
+      show();
+    });
+    bar.push(h('div', { class: 'slice' }, h('label', { for: 'f-slice' }, 'Slice'), range, out));
+    queueMicrotask(show);
+  }
   $('bar').replaceChildren(...bar.filter((n): n is Node => !!n));
   const sw = (v: string, label: string) => h('span', {}, h('i', { style: `background:var(${v})` }), label);
   const ramp = (stops: string[], l: string, r: string) =>
     h('span', {}, l, h('i', { class: 'ramp', style: `background:linear-gradient(90deg,${stops.map((v) => `var(${v})`).join(',')})` }), r);
-  const showingSolid = viewer.geometry === 'solid' && !!solid;
+  const rampAll = ['--mx-data-mint', '--mx-data-blue', '--mx-data-indigo', '--mx-data-violet', '--mx-data-void', '--mx-data-maroon-deep', '--mx-data-maroon', '--mx-data-salmon', '--mx-data-blush'];
+  const fieldView = viewer.geometry !== 'graph';
   $('legend').replaceChildren(...(
-    showingSolid ? [h('span', {}, `voxel solid · ${fmt(solid!.h, 2)} mm voxels`)]
+    fieldView && !field ? [h('span', {}, busy ? 'building the distance field… showing the beam graph' : 'no field yet')]
+    : viewer.geometry === 'volume' || viewer.geometry === 'slice' ? [
+        ramp(rampAll, '−1 inside', `+1 outside · band ±${fmt(field!.sdf.grid.band, 1)} mm`),
+        h('span', { id: 'slice-note' })]
     : viewer.mode === 'status' ? [sw('--mx-data-blue', 'prints as is'), sw('--mx-data-indigo', 'short bridge'), sw('--mx-data-salmon', 'too slender or thin'), sw('--mx-data-blush', 'overhang, unsupported or overstressed')]
     : viewer.mode === 'angle' ? [
         ramp(['--mx-data-blush', '--mx-data-salmon', '--mx-data-maroon'], '0°', `${recipe.profile.minAngle}°`),
@@ -325,8 +363,17 @@ function renderProcess() {
   });
   const store = recipe.profile as unknown as Params;
   $('process').replaceChildren(select,
-    ...profileSpecs.map((s) => field('v', { ...s, max: Math.max(s.max, Math.min(store[s.key], 1000)) }, store[s.key],
+    ...profileSpecs.map((s) => field_('v', { ...s, max: Math.max(s.max, Math.min(store[s.key], 1000)) }, store[s.key],
       (v) => { store[s.key] = v; (s.key === 'minAngle' ? regrowSoon : resettleSoon)(); })));
+}
+/** What the field says about the layer under the slice. */
+function sliceNote() {
+  const el = document.getElementById('slice-note');
+  if (!el) return;
+  const l = viewer.layerAt(viewer.sliceZ);
+  el.textContent = viewer.geometry === 'slice' && l
+    ? `layer ${l.index} · ${fmt(l.area)} mm² of material` + (l.overhang ? ` · ${fmt(l.overhang, 1)} mm² overhanging` : '')
+    : '';
 }
 function renderReport() {
   if (!result) return;
@@ -363,19 +410,34 @@ function renderReport() {
     ...dd('Section, thinnest', `${fmt(m.thinnest, 2)} mm`), ...dd('Section, widest', `${fmt(m.widest, 2)} mm`),
     ...(m.maxUtilisation != null ? [...dd('Peak stress', `${fmt(m.maxUtilisation * 100)}% of allowable`), ...dd('Deflection', `${fmt(m.maxDisplacement!, 2)} mm`)] : []),
     ...dd('Volume, struts', `${fmt(m.volume / 1000, 2)} cm³`),
-    ...(solid ? dd('Volume, voxel solid', `${fmt(solid.volume / 1000, 2)} cm³`) : []),
-    ...dd(`Mass in ${recipe.profile.material}`, `${fmt(((solid ? solid.volume : m.volume) / 1000) * recipe.profile.density, 1)} g`),
+    ...(field ? dd('Volume, field', `${fmt(field.sdf.volume / 1000, 2)} cm³`) : []),
+    ...dd(`Mass in ${recipe.profile.material}`, `${fmt(((field ? field.sdf.volume : m.volume) / 1000) * recipe.profile.density, 1)} g`),
     ...dd('Relative density', `${fmt(m.relativeDensity * 100, 2)}%`),
   );
 }
-function renderSolid() {
-  if (!document.getElementById('solid')) return;
-  $('solid').replaceChildren(
-    ...solidParams.map((s) => field('s', s, recipe.solid[s.key], (v) => { recipe.solid[s.key] = v; if (solid) dropSolid(); })),
-    h('button', { class: solid ? '' : 'primary', disabled: busy ? '' : false, onclick: buildVoxels }, busy === 'voxelising' ? 'Building…' : solid ? 'Rebuild voxel solid' : 'Build voxel solid'),
-    h('p', { class: 'note' }, solid
-      ? `${fmt(solid.mesh.indices.length / 3)} triangles from ${fmt(solid.h, 2)} mm voxels in ${fmt(solid.ms / 1000, 1)} s. It goes out of date when the structure changes.`
-      : 'Merges every strut and its section into one continuous body, with joints blended. Slower than lines, so build it when a variant is worth a closer look.'),
+function renderField() {
+  if (!document.getElementById('field')) return;
+  const sum = (a: Float32Array) => a.reduce((x, y) => x + y, 0);
+  let summary: Child = h('p', { class: 'note' }, busy === 'field' ? 'Building…' : 'Built automatically once the struts are shaped.');
+  if (field) {
+    const g = field.sdf.grid, l = field.sdf.layers;
+    const stored = (g.leafCount * 512) / (g.dims[0] * g.dims[1] * g.dims[2]);
+    const over = sum(l.overhang) / Math.max(sum(l.surface), 1e-9);
+    let worst = 0;
+    for (let z = 1; z < l.overhang.length; z++) if (l.overhang[z] > l.overhang[worst]) worst = z;
+    summary = h('div', {},
+      h('dl', { class: 'metrics' },
+        h('dt', {}, 'Grid'), h('dd', {}, `${g.dims.join(' × ')} at ${fmt(g.voxel, 2)} mm`),
+        h('dt', {}, 'Stored'), h('dd', {}, `${fmt(g.leafCount)} leaves · ${fmt(stored * 100)}% of the box`),
+        h('dt', {}, 'Volume'), h('dd', {}, `${fmt(field.sdf.volume / 1000, 2)} cm³`),
+        h('dt', {}, 'Overhanging surface'), h('dd', {}, `${fmt(over * 100, 1)}%`),
+        ...(over > 0 ? [h('dt', {}, 'Worst layer'), h('dd', {}, `${worst} · ${fmt(g.origin[2] + worst * g.voxel, 1)} mm`)] : []),
+        h('dt', {}, 'Built in'), h('dd', {}, `${fmt(field.ms / 1000, 1)} s`)),
+      h('p', { class: 'note' }, 'Overhangs here are read off the field’s surface normal, so they include joints, blends and caps the strut check cannot see. Shown in blush on the surface and coral on the slice in the Printability colouring.'));
+  }
+  $('field').replaceChildren(
+    ...sdfParams.map((s) => field_('s', s, recipe.sdf[s.key], (v) => { recipe.sdf[s.key] = v; rebuildFieldSoon(); })),
+    summary,
   );
 }
 
@@ -409,8 +471,7 @@ function renderExport() {
       h('button', { onclick: need((r) => save(base(), 'obj', toOBJ(r.graph, `flock weave seed ${recipe.seed}`))) }, 'OBJ polylines'),
       h('button', { onclick: need((r) => save(base(), 'json', toJSON(r.graph, r.shaped.sections, { recipe, metrics: r.validation.metrics }))) }, 'JSON + sections')),
     h('div', { class: 'row' },
-      h('button', { onclick: need((r) => save(`${base()}-profiles`, 'stl', toSTL(sweep(r.graph, r.shaped.sections)))) }, 'STL profiles'),
-      h('button', { onclick: need(() => (solid ? save(`${base()}-solid`, 'stl', toSTL(solid.mesh)) : note('Build the voxel solid first.'))) }, 'STL voxel solid')),
+      h('button', { onclick: need(() => (field ? save(`${base()}-sdf`, 'json', sdfToJSON(field.sdf.grid, { recipe })) : note('The distance field is still building.'))) }, 'SDF (sparse JSON)')),
     h('div', { class: 'row' },
       h('button', { onclick: need(async (r) => {
         const text = toOBJ(r.graph, `flock weave seed ${recipe.seed}`);
@@ -424,7 +485,7 @@ function renderExport() {
           box.select();
         }
       }) }, 'Copy OBJ')),
-    h('p', { class: 'note', id: 'export-note' }, 'OBJ holds one polyline per chain between junctions, in mm with Z up. JSON adds the section ellipse at every node. The voxel STL is the one to print.'),
+    h('p', { class: 'note', id: 'export-note' }, 'OBJ holds one polyline per chain between junctions, in mm with Z up. JSON adds the section ellipse at every node. The SDF file holds the sparse field as 8³ leaves for conversion to OpenVDB or meshing downstream.'),
   );
 }
 
@@ -435,15 +496,15 @@ $('report').replaceChildren(
   ...groupsOf(structureParams).map((grp) => section(grp, false, ...fieldsFor('t', structureParams, grp, recipe.structure, resettleSoon))),
   section('Process and material', false, h('div', { id: 'process', class: 'fields', style: 'margin:0' })),
   section('Measurements', true, h('dl', { class: 'metrics', id: 'metrics' })),
-  section('Voxel solid', true, h('div', { id: 'solid', class: 'fields', style: 'margin:0' })),
+  section('Distance field', true, h('div', { id: 'field', class: 'fields', style: 'margin:0' })),
   section('Export', false, h('div', { id: 'export', class: 'fields', style: 'margin:0' })),
   h('p', { class: 'note' }, 'Process limits and material values are rules of thumb. The analysis is linear elastic with rigid joints and does not check buckling. Calibrate with test prints before relying on it.'),
 );
-viewer.geometry = 'profiles';
+viewer.geometry = 'surface';
 renderDesign();
 renderBar();
 renderProcess();
-renderSolid();
+renderField();
 renderExport();
 viewer.frame(recipe.domain.z, Math.max(recipe.domain.x, recipe.domain.y));
 grow(false);

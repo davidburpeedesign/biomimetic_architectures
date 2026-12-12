@@ -150,3 +150,9 @@ button:disabled { color: var(--text-muted); border-color: var(--line); cursor: d
 .list-cols { color: var(--text-muted); font-size: 12px; }
 .list-row input[type='number'] { width: 100%; min-width: 0; font: var(--type-micro); line-height: 1; padding: var(--sp-1); min-height: 24px; cursor: text; appearance: textfield; -moz-appearance: textfield; }
 .list-row input[type='number']::-webkit-inner-spin-button { appearance: none; }
+
+/* Slice height control in the view bar. */
+.slice { display: flex; align-items: center; gap: var(--sp-3); flex: 1 1 280px; min-width: 220px; }
+.slice label { font: var(--type-label); text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-secondary); }
+.slice input[type='range'] { flex: 1; }
+.slice output { font: var(--type-micro); font-variant-numeric: tabular-nums; white-space: nowrap; min-width: 140px; }

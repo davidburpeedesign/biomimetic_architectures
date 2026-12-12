@@ -1,8 +1,9 @@
 import { Graph, polylines } from './graph';
 import type { Sections } from './sections';
-import type { Mesh } from './solid';
+import { LEAF, type SdfGrid } from './sdf';
 
 const f = (n: number) => +n.toFixed(4);
+const f4 = f;
 
 /** Wavefront OBJ with one `l` polyline element per chain. Opens as curves in Rhino, Blender, Houdini. */
 export function toOBJ(g: Graph, title = 'biomimetic structure'): string {
@@ -28,26 +29,36 @@ export function toJSON(g: Graph, s: Sections | null, meta: Record<string, unknow
   });
 }
 
-/** Binary STL from an indexed triangle mesh (a swept preview or a voxel solid). */
-export function toSTL(m: Mesh): ArrayBuffer {
-  const count = m.indices.length / 3, p = m.positions;
-  const buf = new ArrayBuffer(84 + count * 50);
-  const dv = new DataView(buf);
-  dv.setUint32(80, count, true);
-  for (let t = 0; t < count; t++) {
-    const o = 84 + t * 50;
-    const a = m.indices[t * 3] * 3, b = m.indices[t * 3 + 1] * 3, c = m.indices[t * 3 + 2] * 3;
-    const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2];
-    const vx = p[c] - p[a], vy = p[c + 1] - p[a + 1], vz = p[c + 2] - p[a + 2];
-    let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-    const l = Math.hypot(nx, ny, nz) || 1;
-    (nx /= l), (ny /= l), (nz /= l);
-    dv.setFloat32(o, nx, true);
-    dv.setFloat32(o + 4, ny, true);
-    dv.setFloat32(o + 8, nz, true);
-    [a, b, c].forEach((v, k) => {
-      for (let i = 0; i < 3; i++) dv.setFloat32(o + 12 + k * 12 + i * 4, p[v + i], true);
-    });
+/**
+ * The sparse distance field as JSON: a header and the stored 8³ leaves, each value quantised to
+ * int8 (value × 127) and the lot base64-encoded. Anything not listed is background (+1, outside).
+ * Enough to rebuild the field or convert it to OpenVDB downstream.
+ */
+export function sdfToJSON(f: SdfGrid, meta: Record<string, unknown> = {}): string {
+  const lx = f.dims[0] / LEAF, ly = f.dims[1] / LEAF;
+  const leaves: number[] = new Array(f.leafCount * 3);
+  for (let slot = 0; slot < f.leafIndex.length; slot++) {
+    const at = f.leafIndex[slot];
+    if (at >= 0) (leaves[at * 3] = slot % lx), (leaves[at * 3 + 1] = Math.floor(slot / lx) % ly), (leaves[at * 3 + 2] = Math.floor(slot / (lx * ly)));
   }
-  return buf;
+  const bytes = new Uint8Array(f.values.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = Math.round(f.values[i] * 127) & 255;
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return JSON.stringify({
+    format: 'biomimetic-architectures/sdf@1',
+    units: 'mm',
+    up: 'z',
+    ...meta,
+    origin: f.origin.map(f4),
+    voxel: f.voxel,
+    dims: f.dims,
+    band: f.band,
+    value: 'signed distance / band, clamped to -1..1; negative inside',
+    background: 1,
+    leaf: LEAF,
+    encoding: 'int8 (value x 127), base64; within a leaf x runs fastest, then y, then z',
+    leaves,
+    data: btoa(bin),
+  });
 }

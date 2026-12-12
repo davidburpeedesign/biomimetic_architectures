@@ -1,14 +1,14 @@
 /**
  * Headless generator.
- *   npm run generate -- --seed 12 --shape dome --profile fdm --set agents=48 --set counter=1 --solid --out out/weave
- * Writes <out>.obj (polylines), <out>.json (graph + sections + recipe) and <out>-profiles.stl,
- * plus <out>-solid.stl with --solid, and prints the validation report.
+ *   npm run generate -- --seed 12 --shape dome --profile fdm --set agents=48 --set counter=1 --sdf --out out/weave
+ * Writes <out>.obj (polylines) and <out>.json (graph + sections + recipe), plus <out>-sdf.json
+ * (the sparse distance field) with --sdf, and prints the validation report.
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
-  buildSolid, defaultRecipe, flockParams, generate, postParams, profiles, solidParams, structureParams, sweep,
-  toJSON, toOBJ, toSTL, type DomainShape,
+  buildSdf, defaultRecipe, flockParams, generate, postParams, profiles, sdfParams, sdfToJSON, structureParams,
+  toJSON, toOBJ, type DomainShape,
 } from '../src/core';
 
 const args = process.argv.slice(2);
@@ -28,12 +28,12 @@ if (args.includes('--help') || args.includes('-h')) {
   --set k=v              override any parameter below (repeatable)
   --keepout x,y,z,r      add a keep-out sphere (repeatable)
   --attract x,y,z,reach,strength   add an attractor (repeatable)
-  --solid                also build the voxel solid and write <out>-solid.stl
+  --sdf                  also build the distance field and write <out>-sdf.json
   --out <path>           output path without extension (default out/flock-<seed>)`);
   list('Flock rules, variables, constraints', flockParams);
   list('Clean-up', postParams);
   list('Load case and strut shaping', structureParams);
-  list('Voxel solid', solidParams);
+  list('Distance field', sdfParams);
   process.exit(0);
 }
 
@@ -47,7 +47,7 @@ if (!profile) throw new Error(`Unknown profile. Available: ${profiles.map((p) =>
 recipe.profile = { ...profile };
 for (const kv of all('set')) {
   const [k, v] = kv.split('=');
-  const store = [recipe.params, recipe.post, recipe.structure, recipe.solid, recipe.profile as unknown as Record<string, number>].find((s) => k in s);
+  const store = [recipe.params, recipe.post, recipe.structure, recipe.sdf, recipe.profile as unknown as Record<string, number>].find((s) => k in s);
   if (!store) throw new Error(`Unknown parameter "${k}". Run with --help for the list.`);
   store[k] = Number(v);
 }
@@ -69,8 +69,7 @@ const out = get('out', `out/flock-${recipe.seed}`)!;
 mkdirSync(dirname(out), { recursive: true });
 writeFileSync(`${out}.obj`, toOBJ(graph, `flock weave seed ${recipe.seed}`));
 writeFileSync(`${out}.json`, toJSON(graph, shaped.sections, { recipe, metrics: m, issues: validation.issues }));
-writeFileSync(`${out}-profiles.stl`, Buffer.from(toSTL(sweep(graph, shaped.sections))));
-const wrote = [`${out}.obj`, `${out}.json`, `${out}-profiles.stl`];
+const wrote = [`${out}.obj`, `${out}.json`];
 
 console.log(`flock weave · seed ${recipe.seed} · ${steps} steps · ${ms.toFixed(0)} ms`);
 console.log(`${m.nodes} nodes, ${m.edges} struts, ${m.polylines} polylines, ${m.loops} loops, ${m.components} part(s)`);
@@ -78,11 +77,13 @@ console.log(`${(m.totalLength / 1000).toFixed(2)} m of strut, sections ${m.thinn
 console.log(`Printable on ${recipe.profile.name}: ${(m.printable * 100).toFixed(1)}% of strut length`);
 const mark = { error: '✗', warning: '!', info: '·', pass: '✓' };
 for (const i of validation.issues) console.log(`  ${mark[i.severity]} ${i.title}: ${i.detail}`);
-if (args.includes('--solid')) {
+if (args.includes('--sdf')) {
   const t1 = performance.now();
-  const solid = buildSolid(recipe, result);
-  writeFileSync(`${out}-solid.stl`, Buffer.from(toSTL(solid.mesh)));
-  wrote.push(`${out}-solid.stl`);
-  console.log(`Voxel solid: ${solid.field.dims.join(' × ')} voxels at ${solid.field.h.toFixed(2)} mm, ${(solid.mesh.indices.length / 3).toLocaleString('en-US')} triangles, ${(solid.volume / 1000).toFixed(2)} cm³, ${(performance.now() - t1).toFixed(0)} ms`);
+  const { grid, volume, layers } = buildSdf(recipe, result);
+  writeFileSync(`${out}-sdf.json`, sdfToJSON(grid, { recipe }));
+  wrote.push(`${out}-sdf.json`);
+  const sum = (a: Float32Array) => a.reduce((x, y) => x + y, 0);
+  const dense = grid.dims[0] * grid.dims[1] * grid.dims[2];
+  console.log(`Distance field: ${grid.dims.join(' × ')} voxels at ${grid.voxel.toFixed(2)} mm, ${grid.leafCount.toLocaleString('en-US')} leaves (${((grid.leafCount * 512 * 100) / dense).toFixed(1)}% of the box stored), ${(volume / 1000).toFixed(2)} cm³, ${((sum(layers.overhang) * 100) / sum(layers.surface)).toFixed(1)}% of surface overhangs, ${(performance.now() - t1).toFixed(0)} ms`);
 }
 console.log(`Wrote ${wrote.join(', ')}`);
