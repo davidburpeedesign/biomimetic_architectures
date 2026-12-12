@@ -33,8 +33,10 @@ const viewer = new Viewer($('view') as HTMLCanvasElement);
 // ---------------------------------------------------------------- run loop
 function present() {
   if (!result) return;
+  viewer.minAngle = recipe.profile.minAngle;
   viewer.setGraph(result.graph, result.validation, recipe.profile.diameter);
   renderReport();
+  if (viewer.mode === 'angle') renderBar();
   const m = result.validation.metrics;
   $('status').textContent = `${fmt(result.steps)} steps · ${fmt(m.nodes)} nodes · ${fmt(m.polylines)} polylines · ${fmt(elapsed)} ms`;
 }
@@ -142,7 +144,6 @@ function renderDesign() {
     grow(animate);
   });
   $('design').replaceChildren(
-    h('h1', {}, 'Swarm lattice explorer'),
     h('p', { class: 'lede' }, 'Grow interconnected polyline structures from multi-agent rules, then check them against the limits of a printing process.'),
     h('div', { class: 'tabs', role: 'group', 'aria-label': 'Algorithm' },
       ...algorithms.map((a) => h('button', {
@@ -180,11 +181,14 @@ function renderBar() {
   ];
   $('bar').replaceChildren(...bar.filter((n): n is Node => !!n));
   const sw = (v: string, label: string) => h('span', {}, h('i', { style: `background:var(${v})` }), label);
-  const ramp = (a: string, b: string, l: string, r: string) => h('span', {}, l, h('i', { class: 'ramp', style: `background:linear-gradient(90deg,var(${a}),var(${b}))` }), r);
+  const ramp = (stops: string[], l: string, r: string) =>
+    h('span', {}, l, h('i', { class: 'ramp', style: `background:linear-gradient(90deg,${stops.map((v) => `var(${v})`).join(',')})` }), r);
   $('legend').replaceChildren(...(
-    viewer.mode === 'status' ? [sw('--ok', 'prints as is'), sw('--bridge', 'short bridge'), sw('--slender', 'too slender'), sw('--bad', 'overhang or unsupported')]
-    : viewer.mode === 'angle' ? [ramp('--bad', '--ok', '0°', '90° from plate')]
-    : viewer.mode === 'height' ? [ramp('--slender', '--accent', 'plate', 'top')]
+    viewer.mode === 'status' ? [sw('--mx-data-blue', 'prints as is'), sw('--mx-data-indigo', 'short bridge'), sw('--mx-data-salmon', 'too slender'), sw('--mx-data-blush', 'overhang or unsupported')]
+    : viewer.mode === 'angle' ? [
+        ramp(['--mx-data-blush', '--mx-data-salmon', '--mx-data-maroon'], '0°', `${recipe.profile.minAngle}°`),
+        ramp(['--mx-data-indigo', '--mx-data-blue', '--mx-data-mint'], '', '90° from plate')]
+    : viewer.mode === 'height' ? [ramp(['--mx-data-indigo', '--mx-data-blue', '--mx-data-mint'], 'plate', 'top')]
     : []));
 }
 
@@ -227,8 +231,8 @@ function renderReport() {
       h('strong', {}, `${fmt(m.printable * 100, m.printable > 0.995 && m.printable < 1 ? 1 : 0)}%`),
       h('span', {}, `of strut length prints without support on ${recipe.profile.name}`),
       h('div', { class: 'meter', role: 'img', 'aria-label': `Prints as is ${fmt(pct(share.ok))}%, bridged ${fmt(pct(share.bridge))}%, too slender ${fmt(pct(share.slender))}%, overhang or unsupported ${fmt(pct(share.bad))}%` },
-        h('i', { style: `width:${pct(share.ok)}%;background:var(--ok)` }), h('i', { style: `width:${pct(share.bridge)}%;background:var(--bridge)` }),
-        h('i', { style: `width:${pct(share.slender)}%;background:var(--slender)` }), h('i', { style: `width:${pct(share.bad)}%;background:var(--bad)` }))),
+        h('i', { style: `width:${pct(share.ok)}%;background:var(--mx-data-blue)` }), h('i', { style: `width:${pct(share.bridge)}%;background:var(--mx-data-indigo)` }),
+        h('i', { style: `width:${pct(share.slender)}%;background:var(--mx-data-salmon)` }), h('i', { style: `width:${pct(share.bad)}%;background:var(--mx-data-blush)` }))),
     h('ul', { class: 'issues' }, ...v.issues.map((i) => h('li', { class: i.severity }, h('b', {}, i.title, h('em', {}, word[i.severity])), h('p', {}, i.detail)))),
   );
   $('metrics').replaceChildren(
@@ -291,7 +295,7 @@ function renderExport() {
 // ---------------------------------------------------------------- boot
 $('report').replaceChildren(
   h('h2', {}, 'Printability'),
-  h('div', { id: 'verdict', style: 'display:flex;flex-direction:column;gap:14px' }),
+  h('div', { id: 'verdict', style: 'display:flex;flex-direction:column;gap:24px' }),
   section('Process limits', false, h('div', { id: 'process', class: 'fields', style: 'margin:0' })),
   section('Measurements', true, h('dl', { class: 'metrics', id: 'metrics' })),
   section('Export', true, h('div', { id: 'export', class: 'fields', style: 'margin:0' })),

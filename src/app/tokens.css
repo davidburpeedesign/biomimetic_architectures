@@ -1,0 +1,61 @@
+/*
+ * MORPHXGEN · light mode visual language.
+ * Paper canvas, ink type, one coral accent used like an indicator light.
+ * Data colours (--mx-data-*) appear only inside renders and plots, never as UI chrome.
+ * Only the light theme is specified so far, so the page is light in every host theme.
+ */
+:root,
+[data-theme='light'],
+[data-theme='dark'] {
+  --bg: #f2f1ed;
+  --bg-deep: #e7e6e1;
+  --surface-raise: #fafaf8;
+  --text-primary: #222222;
+  --text-emphasis: #000000;
+  --text-muted: rgba(34, 34, 34, 0.65);
+  --text-faint: rgba(34, 34, 34, 0.5);
+  --accent: #e48484;
+  --accent-press: #b76a6a;
+  --accent-text: #a84d4f;
+  --focus-ring: #b76a6a;
+  --line: rgba(34, 34, 34, 0.16);
+  --line-soft: rgba(34, 34, 34, 0.08);
+  --line-strong: #222222;
+
+  /* Renders sit in a void panel on paper and keep a near-black ground. */
+  --void: #222222;
+  --void-ground: #1e1d1e;
+  --void-text: rgba(242, 241, 237, 0.72);
+  --void-line: rgba(242, 241, 237, 0.1);
+  --void-line-strong: rgba(242, 241, 237, 0.38);
+
+  /* Data gradient: 9 even stops, cool → void → hot. */
+  --mx-data-mint: #c6e0d9;
+  --mx-data-blue: #6b95c2;
+  --mx-data-indigo: #4c58ad;
+  --mx-data-violet: #312f4a;
+  --mx-data-void: #1e1d1e;
+  --mx-data-maroon-deep: #472b31;
+  --mx-data-maroon: #8d3e46;
+  --mx-data-salmon: #d37269;
+  --mx-data-blush: #ebdcdb;
+  --mx-data-ramp: linear-gradient(90deg, #c6e0d9 0%, #6b95c2 12.5%, #4c58ad 25%, #312f4a 37.5%, #1e1d1e 50%, #472b31 62.5%, #8d3e46 75%, #d37269 87.5%, #ebdcdb 100%);
+
+  /* Type */
+  --font-display: 'Space Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --font-mono: 'Intel One Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --font-wordmark: 'Montserrat', 'Avenir Next', 'Segoe UI', sans-serif;
+  --type-display-m: 400 48px/1 var(--font-display);
+  --type-ui: 400 20px/1 var(--font-mono);
+  --type-label: 400 16px/1 var(--font-mono);
+  --type-micro: 400 14px/1.45 var(--font-mono);
+  --track: 0.04em;
+
+  /* Spacing scale */
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px; --sp-6: 32px; --sp-7: 48px; --sp-8: 64px;
+
+  /* Shape: hard corners; 2px only on cells, chips, buttons and tags. Flat, no shadows. */
+  --radius: 2px;
+
+  color-scheme: light;
+}

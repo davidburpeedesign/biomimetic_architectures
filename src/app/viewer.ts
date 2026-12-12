@@ -16,12 +16,16 @@ export class Viewer {
   private lines = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ vertexColors: true }));
   private tubes: THREE.InstancedMesh | null = null;
   private agents = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ size: 5, sizeAttenuation: false }));
-  private markers = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ size: 2.5, sizeAttenuation: false, transparent: true, opacity: 0.55 }));
+  private markers = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ size: 2.5, sizeAttenuation: false, transparent: true, opacity: 0.4 }));
   private plate = new THREE.Group();
   private envelope = new THREE.Group();
   private light = new THREE.DirectionalLight(0xffffff, 2.2);
   private dirty = true;
-  private palette = { ok: new THREE.Color(), bridge: new THREE.Color(), bad: new THREE.Color(), slender: new THREE.Color(), line: new THREE.Color(), accent: new THREE.Color(), grid: new THREE.Color(), muted: new THREE.Color() };
+  /** Data-ramp stops, coolest (mint) to hottest (blush); struts are coloured only from these. */
+  private ramp = ['mint', 'blue', 'indigo', 'violet', 'void', 'maroon-deep', 'maroon', 'salmon', 'blush'].map(() => new THREE.Color());
+  private palette = { line: new THREE.Color(), accent: new THREE.Color(), grid: new THREE.Color(), envelope: new THREE.Color() };
+  /** Self-supporting angle, which splits the angle view into its cool and hot halves. */
+  minAngle = 45;
   mode: ColorMode = 'status';
   showTubes = false;
   private last: { g: Graph; v: Validation | null; d: number } | null = null;
@@ -39,7 +43,6 @@ export class Viewer {
     this.scene.add(this.plate, this.envelope, this.lines, this.agents, this.markers, this.light, new THREE.HemisphereLight(0xffffff, 0x666666, 1.6));
     new ResizeObserver(() => this.resize()).observe(canvas.parentElement!);
     new MutationObserver(() => this.retheme()).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
-    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => this.retheme());
     this.readTheme();
     this.resize();
     const tick = () => {
@@ -54,17 +57,22 @@ export class Viewer {
   }
 
   private readTheme() {
-    this.palette.ok.set(css('--ok'));
-    this.palette.bridge.set(css('--bridge'));
-    this.palette.bad.set(css('--bad'));
-    this.palette.slender.set(css('--slender'));
-    this.palette.line.set(css('--line'));
+    ['mint', 'blue', 'indigo', 'violet', 'void', 'maroon-deep', 'maroon', 'salmon', 'blush'].forEach((n, i) => this.ramp[i].set(css(`--mx-data-${n}`)));
+    this.palette.line.set(css('--bg'));
     this.palette.accent.set(css('--accent'));
-    this.palette.grid.set(css('--grid'));
-    this.palette.muted.set(css('--muted'));
-    this.scene.background = new THREE.Color(css('--paper'));
+    // Hairlines are paper at low alpha; three.js lines take the blended colour.
+    const ground = new THREE.Color(css('--void-ground'));
+    this.palette.grid.copy(ground).lerp(this.palette.line, 0.1);
+    this.palette.envelope.copy(ground).lerp(this.palette.line, 0.38);
+    this.scene.background = ground;
     (this.agents.material as THREE.PointsMaterial).color.copy(this.palette.accent);
-    (this.markers.material as THREE.PointsMaterial).color.copy(this.palette.muted);
+    (this.markers.material as THREE.PointsMaterial).color.copy(this.palette.line);
+  }
+  /** Sample between ramp stops `from` and `to` (indices into the 9-stop ramp) at t in 0–1. */
+  private sample(from: number, to: number, t: number, out: THREE.Color) {
+    const x = from + (to - from) * Math.min(1, Math.max(0, t));
+    const i = Math.min(Math.floor(x), 7);
+    return out.copy(this.ramp[i]).lerp(this.ramp[i + 1], x - i);
   }
   private retheme() {
     this.readTheme();
@@ -96,7 +104,7 @@ export class Viewer {
     grid.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
     this.plate.add(new THREE.LineSegments(grid, mat));
 
-    const env = new THREE.LineBasicMaterial({ color: this.palette.muted, transparent: true, opacity: 0.45 });
+    const env = new THREE.LineBasicMaterial({ color: this.palette.envelope });
     const { shape, x, y, z } = domain;
     const loop = (h: number, s: number) => {
       const p: THREE.Vector3[] = [];
@@ -134,15 +142,19 @@ export class Viewer {
   }
 
   private edgeColor(i: number, g: Graph, v: Validation | null, zMax: number, out: THREE.Color) {
-    const p = this.palette;
-    if (this.mode === 'plain' || !v) return out.copy(p.line);
+    if (this.mode === 'plain' || !v) return out.copy(this.palette.line);
     if (this.mode === 'status') {
+      // Cool = fine, hot = problem, hotter = worse.
       const f = v.edgeFlags[i];
-      return out.copy(f & FLAG.unsupported || f & FLAG.overhang ? p.bad : f & FLAG.slender ? p.slender : f & FLAG.bridged ? p.bridge : p.ok);
+      return out.copy(this.ramp[f & FLAG.unsupported || f & FLAG.overhang ? 8 : f & FLAG.slender ? 7 : f & FLAG.bridged ? 2 : 1]);
     }
-    if (this.mode === 'angle') return out.copy(p.bad).lerp(p.ok, Math.min(1, v.edgeAngle[i] / 90));
+    if (this.mode === 'angle') {
+      // Diverging about the self-supporting angle, skipping the void stops so no strut vanishes.
+      const a = v.edgeAngle[i], lim = this.minAngle;
+      return a >= lim ? this.sample(2, 0, (a - lim) / Math.max(90 - lim, 1e-6), out) : this.sample(6, 8, (lim - a) / Math.max(lim, 1e-6), out);
+    }
     const [a, b] = g.edges[i];
-    return out.copy(p.slender).lerp(p.accent, (g.nodes[a][2] + g.nodes[b][2]) / 2 / (zMax || 1));
+    return this.sample(2, 0, (g.nodes[a][2] + g.nodes[b][2]) / 2 / (zMax || 1), out);
   }
 
   /** Show a graph. With a validation, struts are coloured by the current mode. */

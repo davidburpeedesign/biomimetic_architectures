@@ -74,6 +74,18 @@ of strut length that passes every check.
 The profile values are rules of thumb for strut lattices, not machine certifications. Calibrate
 them with test prints. There is no structural analysis yet.
 
+## Visual language
+
+The explorer follows the MORPHXGEN light-mode language: paper canvas, ink type, one coral accent
+used like an indicator light, hard corners, no shadows. Tokens live in `src/app/tokens.css`.
+
+- The 3D view is a render, so it sits in a void panel on a near-black ground.
+- Struts, the legend and the printability meter are coloured only from the nine-stop data ramp:
+  cool means fine, hot means a problem, hotter means worse. The angle view diverges about the
+  self-supporting angle and skips the void stops so no strut disappears into the ground.
+- Coral marks the primary action, the active algorithm, failed checks and live agents.
+- Only the light theme is specified so far, so the page stays light in dark hosts.
+
 ## Layout
 
 ```
@@ -85,7 +97,7 @@ src/core/            no DOM, runs in Node and the browser
   validate.ts        process profiles, checks, metrics
   export.ts          OBJ polylines, binary STL struts, JSON
   pipeline.ts        Recipe → Result
-src/app/             three.js explorer
+src/app/             three.js explorer (tokens.css holds the visual language)
 cli/generate.ts      headless generator
 tests/               vitest
 ```
